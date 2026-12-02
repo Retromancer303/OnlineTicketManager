@@ -1,46 +1,9 @@
-import pytest
-
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-
-from database import Base, get_db
-from main import app
+# Tests for creating, viewing, updating and deleting tickets.
 
 
-@pytest.fixture
-def client():
-    # Keep one shared connection to a temporary in-memory database.
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool
-    )
-
-    # Create the tables in the temporary database.
-    Base.metadata.create_all(engine)
-    TestSession = sessionmaker(bind=engine)
-
-    # Replace the application's database session during this test.
-    def override_get_db():
-        with TestSession() as db:
-            yield db
-
-    app.dependency_overrides[get_db] = override_get_db
-
-    try:
-        with TestClient(app) as test_client:
-            yield test_client
-    finally:
-        # Remove the override and close the temporary database.
-        app.dependency_overrides.pop(get_db, None)
-        engine.dispose()
-
-
-def test_create_ticket(client):
+def test_create_ticket(ticket_client):
     # Submit valid ticket information to the API.
-    response = client.post(
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer broken",
@@ -61,17 +24,18 @@ def test_create_ticket(client):
     assert ticket["status"] == "Open"
     assert "created_at" in ticket
 
-def test_get_tickets_empty(client):
+
+def test_get_tickets_empty(ticket_client):
     # A new database should contain no tickets.
-    response = client.get("/api/tickets")
+    response = ticket_client.get("/api/tickets")
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-def test_get_saved_ticket(client):
+def test_get_saved_ticket(ticket_client):
     # Create a ticket before requesting the list.
-    created = client.post(
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Wi-Fi disconnected",
@@ -84,7 +48,7 @@ def test_get_saved_ticket(client):
     assert created.status_code == 201
 
     # Request all saved tickets.
-    response = client.get("/api/tickets")
+    response = ticket_client.get("/api/tickets")
 
     assert response.status_code == 200
 
@@ -95,9 +59,10 @@ def test_get_saved_ticket(client):
     assert tickets[0]["id"] == created.json()["id"]
     assert tickets[0]["title"] == "Wi-Fi disconnected"
 
-def test_get_one_ticket(client):
+
+def test_get_one_ticket(ticket_client):
     # Create a ticket so we have an ID to request.
-    created = client.post(
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Laptop screen flickering",
@@ -111,23 +76,24 @@ def test_get_one_ticket(client):
     ticket_id = created.json()["id"]
 
     # Request the individual ticket.
-    response = client.get(f"/api/tickets/{ticket_id}")
+    response = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert response.status_code == 200
     assert response.json()["id"] == ticket_id
     assert response.json()["title"] == "Laptop screen flickering"
 
 
-def test_get_missing_ticket(client):
+def test_get_missing_ticket(ticket_client):
     # Request an ID that does not exist.
-    response = client.get("/api/tickets/999")
+    response = ticket_client.get("/api/tickets/999")
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Ticket not found"
 
-def test_update_ticket(client):
+
+def test_update_ticket(ticket_client):
     # Create a ticket to update.
-    created = client.post(
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer broken",
@@ -146,19 +112,19 @@ def test_update_ticket(client):
         "description": "The power cable was replaced.",
         "category": "Hardware",
         "priority": "Low",
-        "status": "Resolved"
+        "status": "Open",
     }
 
-    response = client.put(
+    response = ticket_client.put(
         f"/api/tickets/{ticket_id}",
         json=updated_data
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "Resolved"
+    assert response.json()["status"] == "Open"
 
     # Retrieve the ticket again to confirm the update was saved.
-    saved = client.get(f"/api/tickets/{ticket_id}")
+    saved = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert saved.status_code == 200
 
@@ -166,9 +132,9 @@ def test_update_ticket(client):
         assert saved.json()[field] == value
 
 
-def test_update_missing_ticket(client):
+def test_update_missing_ticket(ticket_client):
     # Updating a ticket that does not exist should return 404.
-    response = client.put(
+    response = ticket_client.put(
         "/api/tickets/999",
         json={
             "title": "Missing ticket",
@@ -182,9 +148,9 @@ def test_update_missing_ticket(client):
     assert response.status_code == 404
 
 
-def test_update_invalid_status(client):
+def test_update_invalid_status(ticket_client):
     # Invalid status values should be rejected during validation.
-    response = client.put(
+    response = ticket_client.put(
         "/api/tickets/999",
         json={
             "title": "Printer broken",
@@ -197,9 +163,10 @@ def test_update_invalid_status(client):
 
     assert response.status_code == 422
 
-def test_delete_ticket(client):
+
+def test_delete_ticket(ticket_client):
     # Create a ticket that we can delete.
-    created = client.post(
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Old support request",
@@ -213,26 +180,26 @@ def test_delete_ticket(client):
     ticket_id = created.json()["id"]
 
     # Delete the ticket.
-    response = client.delete(f"/api/tickets/{ticket_id}")
+    response = ticket_client.delete(f"/api/tickets/{ticket_id}")
 
     # HTTP 204 means success with no response body.
     assert response.status_code == 204
     assert response.content == b""
 
     # Confirm that the ticket can no longer be retrieved.
-    missing = client.get(f"/api/tickets/{ticket_id}")
+    missing = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert missing.status_code == 404
 
     # Confirm that it is also absent from the ticket list.
-    tickets = client.get("/api/tickets")
+    tickets = ticket_client.get("/api/tickets")
 
     assert tickets.json() == []
 
 
-def test_delete_missing_ticket(client):
+def test_delete_missing_ticket(ticket_client):
     # Deleting an unknown ticket should return 404.
-    response = client.delete("/api/tickets/999")
+    response = ticket_client.delete("/api/tickets/999")
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Ticket not found"

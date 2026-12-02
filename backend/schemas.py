@@ -45,3 +45,49 @@ class TicketResponse(BaseModel):
 # Updating also requires an approved status.
 class TicketUpdate(TicketCreate):
     status: Literal["Open", "In Progress", "Resolved"]
+
+# Validate information submitted during registration.
+class UserCreate(BaseModel):
+    # Reject extra fields, including a submitted role.
+    model_config = ConfigDict(extra="forbid")
+
+    # Allow letters, numbers and underscores only.
+    username: str = Field(
+        min_length=3,
+        max_length=30,
+        pattern=r"^[a-zA-Z0-9_]+$"
+    )
+
+    # Apply password length limits without changing the password.
+    password: str = Field(
+        min_length=8,
+        max_length=128
+    )
+
+
+# Define the account information safe to return to the client.
+class UserResponse(BaseModel):
+    # Read values from SQLAlchemy User objects.
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    role: str
+
+# Validate information submitted when logging in.
+class UserLogin(BaseModel):
+    # Accept only the fields defined below.
+    model_config = ConfigDict(extra="forbid")
+
+    # Require a non-empty username within our account length limit.
+    username: str = Field(
+        min_length=1,
+        max_length=30
+    )
+
+    # Require a non-empty password and limit input size.
+    # Do not strip spaces or otherwise change the password.
+    password: str = Field(
+        min_length=1,
+        max_length=128
+    )
