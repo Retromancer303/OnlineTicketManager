@@ -1,31 +1,45 @@
-name: Deploy Terraform to AWS
+name: Deploy website to EC2
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      existing_instance_id:
+        description: 'Optional: existing OnlineTicketManager EC2 instance ID to adopt'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
-# Prevent overlapping infrastructure deployments.
+# This is the only workflow that applies infrastructure or updates EC2.
 concurrency:
   group: terraform-production
   cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     env:
-      TF_IN_AUTOMATION: "true"
-      TF_VAR_repository_url: https://github.com/${{ github.repository }}.git
-
+      AWS_REGION: us-east-1
+      TF_VAR_aws_region: us-east-1
+      TF_IN_AUTOMATION: 'true'
     defaults:
       run:
-        working-directory: Terraform
-
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Download tested frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/dist
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -33,24 +47,188 @@ jobs:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.11.4"
+          terraform_version: '1.11.4'
           terraform_wrapper: false
 
-      - name: Initialise Terraform
-        run: terraform init -input=false
+      - name: Prepare private Terraform state storage
+        run: |
+          set -euo pipefail
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="otm-tfstate-$ACCOUNT-$AWS_REGION"
+          if ! aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+            aws s3api create-bucket --bucket "$BUCKET" --region "$AWS_REGION"
+          fi
+          aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+            'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
+          aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+          aws s3api put-bucket-encryption --bucket "$BUCKET" --server-side-encryption-configuration \
+            '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+          terraform -chdir=Terraform init -input=false \
+            -backend-config="bucket=$BUCKET" \
+            -backend-config="key=OnlineTicketManager/terraform.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
 
-      - name: Validate Terraform
-        run: terraform validate
+      - name: Adopt an existing application instance if state is empty
+        env:
+          EXISTING_ID: ${{ inputs.existing_instance_id }}
+        run: |
+          set -euo pipefail
+          if terraform -chdir=Terraform state list | grep -Fxq aws_instance.server; then
+            echo 'Existing state found; keeping its resources.'
+            exit 0
+          fi
+          INSTANCE="$EXISTING_ID"
+          if [ -z "$INSTANCE" ]; then
+            MATCHES=$(aws ec2 describe-instances \
+              --filters 'Name=tag:Name,Values=OnlineTicketManager' \
+                'Name=instance-state-name,Values=pending,running,stopping,stopped' \
+              --query 'Reservations[].Instances[].InstanceId' --output text)
+            read -ra IDS <<< "$MATCHES"
+            if [ "${#IDS[@]}" -gt 1 ]; then
+              echo 'Multiple application instances found. Run manually with existing_instance_id.'
+              exit 1
+            fi
+            INSTANCE="${IDS[0]:-}"
+          fi
+          if [ -n "$INSTANCE" ]; then
+            GROUPS=$(aws ec2 describe-instances --instance-ids "$INSTANCE" \
+              --query 'Reservations[0].Instances[0].SecurityGroups[].GroupId' --output text)
+            read -ra SG_IDS <<< "$GROUPS"
+            if [ "${#SG_IDS[@]}" -ne 1 ]; then
+              echo 'Existing instance has multiple security groups; import its state manually.'
+              exit 1
+            fi
+            if ! terraform -chdir=Terraform state list | grep -Fxq aws_security_group.server_sg; then
+              terraform -chdir=Terraform import aws_security_group.server_sg "${SG_IDS[0]}"
+            fi
+            terraform -chdir=Terraform import aws_instance.server "$INSTANCE"
+          fi
 
-      - name: Plan infrastructure
-        run: terraform plan -input=false -out=tfplan
+      - name: Plan infrastructure and block destructive replacement
+        run: |
+          set -euo pipefail
+          terraform -chdir=Terraform validate
+          terraform -chdir=Terraform plan -input=false -out=tfplan
+          terraform -chdir=Terraform show -json tfplan > /tmp/otm-plan.json
+          python - <<'PY'
+          import json
+          with open('/tmp/otm-plan.json') as file:
+              plan = json.load(file)
+          destructive = [r['address'] for r in plan.get('resource_changes', [])
+                         if 'delete' in r['change']['actions']]
+          if destructive:
+              raise SystemExit('Refusing to delete/replace existing resources: ' + ', '.join(destructive))
+          PY
+          terraform -chdir=Terraform apply -input=false tfplan
 
-      - name: Apply infrastructure
-        run: terraform apply -input=false tfplan
+      - name: Read EC2 details
+        id: ec2
+        run: |
+          echo "id=$(terraform -chdir=Terraform output -raw instance_id)" >> "$GITHUB_OUTPUT"
+          echo "ip=$(terraform -chdir=Terraform output -raw public_ip)" >> "$GITHUB_OUTPUT"
+          echo "sg=$(terraform -chdir=Terraform output -raw security_group_id)" >> "$GITHUB_OUTPUT"
+          echo "az=$(terraform -chdir=Terraform output -raw availability_zone)" >> "$GITHUB_OUTPUT"
 
-      - name: Show outputs
-        run: terraform output
+      - name: Wait for instance
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.id }}
+        run: |
+          aws ec2 start-instances --instance-ids "$INSTANCE_ID" >/dev/null
+          aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+          aws ec2 wait instance-status-ok --instance-ids "$INSTANCE_ID"
+
+      - name: Refresh public IP after starting instance
+        id: address
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.id }}
+        run: |
+          IP=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+          test "$IP" != None
+          echo "ip=$IP" >> "$GITHUB_OUTPUT"
+
+      - name: Allow this runner temporary SSH access
+        id: ssh_rule
+        env:
+          GROUP_ID: ${{ steps.ec2.outputs.sg }}
+        run: |
+          set -euo pipefail
+          IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '\n')
+          [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          RULE=$(aws ec2 authorize-security-group-ingress --group-id "$GROUP_ID" \
+            --protocol tcp --port 22 --cidr "$IP/32" \
+            --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text)
+          echo "id=$RULE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release and run server setup
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.id }}
+          INSTANCE_AZ: ${{ steps.ec2.outputs.az }}
+          SERVER_IP: ${{ steps.address.outputs.ip }}
+        run: |
+          set -euo pipefail
+          ssh-keygen -t ed25519 -N '' -f /tmp/otm-key >/dev/null
+          tar --exclude='__pycache__' --exclude='*.db' --exclude='.pytest_cache' \
+            -czf /tmp/otm-release.tar.gz backend frontend/dist Terraform/startup.sh
+          SSH=(-i /tmp/otm-key -o BatchMode=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/otm-known-hosts \
+            -o ControlMaster=auto -o ControlPersist=15m -o ControlPath=/tmp/otm-ssh)
+          CONNECTED=false
+          for attempt in $(seq 1 60); do
+            aws ec2-instance-connect send-ssh-public-key --instance-id "$INSTANCE_ID" \
+              --availability-zone "$INSTANCE_AZ" --instance-os-user ubuntu \
+              --ssh-public-key file:///tmp/otm-key.pub >/dev/null
+            if ssh "${SSH[@]}" "ubuntu@$SERVER_IP" true; then
+              CONNECTED=true
+              break
+            fi
+            sleep 10
+          done
+          if [ "$CONNECTED" != true ]; then
+            echo 'SSH connection failed. Check EC2 Instance Connect, IAM permissions and instance networking.'
+            exit 1
+          fi
+          scp "${SSH[@]}" /tmp/otm-release.tar.gz "ubuntu@$SERVER_IP:/tmp/otm-release.tar.gz"
+          ssh "${SSH[@]}" "ubuntu@$SERVER_IP" 'sudo bash -s' <<'REMOTE'
+          set -euo pipefail
+          # A previous failed boot script can be repaired by the setup below.
+          cloud-init status --wait || echo 'Previous cloud-init failed; retrying application setup.'
+          if [ -f /var/lib/online-ticket-manager/tickets.db ]; then
+            python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('/var/lib/online-ticket-manager/tickets.db') as source:
+              with sqlite3.connect('/var/lib/online-ticket-manager/tickets.before-deploy.db') as backup:
+                  source.backup(backup)
+          PY
+          fi
+          mkdir -p /opt/OnlineTicketManager
+          tar -xzf /tmp/otm-release.tar.gz -C /opt/OnlineTicketManager
+          bash /opt/OnlineTicketManager/Terraform/startup.sh
+          cp -a /opt/OnlineTicketManager/frontend/dist/. /var/www/online-ticket-manager/
+          curl --fail --retry 20 --retry-connrefused --retry-delay 3 http://127.0.0.1/api/health
+          test -s /var/www/online-ticket-manager/index.html
+          REMOTE
+
+      - name: Check public website and API
+        env:
+          SERVER_IP: ${{ steps.address.outputs.ip }}
+        run: |
+          curl --fail --retry 5 --retry-delay 5 "http://$SERVER_IP/" -o /tmp/otm-home.html
+          grep -q '<div id="root"' /tmp/otm-home.html
+          curl --fail --retry 5 --retry-delay 5 "http://$SERVER_IP/api/health"
+          echo "Website: http://$SERVER_IP" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary SSH access
+        if: always() && steps.ssh_rule.outputs.id != ''
+        env:
+          GROUP_ID: ${{ steps.ec2.outputs.sg }}
+          RULE_ID: ${{ steps.ssh_rule.outputs.id }}
+        run: |
+          aws ec2 revoke-security-group-ingress --group-id "$GROUP_ID" \
+            --security-group-rule-ids "$RULE_ID"

@@ -1,4 +1,6 @@
 terraform {
+  backend "s3" {}
+
   required_providers {
     aws = {
       source = "hashicorp/aws"
@@ -51,17 +53,16 @@ resource "aws_security_group" "server_sg" {
 }
 
 resource "aws_instance" "server" {
-  ami           = data.aws_ssm_parameter.ubuntu_ami.value
-  instance_type = var.instance_type
+  ami                         = data.aws_ssm_parameter.ubuntu_ami.value
+  instance_type               = var.instance_type
+  associate_public_ip_address = true
 
   vpc_security_group_ids = [
     aws_security_group.server_sg.id
   ]
 
-  # Insert the repository URL into the startup script.
-  user_data = templatefile("${path.module}/startup.sh", {
-    repository_url = var.repository_url
-  })
+  # Prepare the server; GitHub uploads the tested application separately.
+  user_data = file("${path.module}/startup.sh")
 
   # Application updates will be handled separately by CI/CD.
   user_data_replace_on_change = false
@@ -73,6 +74,11 @@ resource "aws_instance" "server" {
 
   metadata_options {
     http_tokens = "required"
+  }
+
+  # A newer published AMI should not automatically replace the database host.
+  lifecycle {
+    ignore_changes = [ami]
   }
 
   tags = {
@@ -88,4 +94,16 @@ output "public_ip" {
 output "application_url" {
   description = "Application address"
   value       = "http://${aws_instance.server.public_ip}"
+}
+
+output "instance_id" {
+  value = aws_instance.server.id
+}
+
+output "security_group_id" {
+  value = aws_security_group.server_sg.id
+}
+
+output "availability_zone" {
+  value = aws_instance.server.availability_zone
 }
